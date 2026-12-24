@@ -32,14 +32,17 @@ internal object GboardDex {
     private const val KEY_VERSION = "version"
 
     /**
-     * 加载剪贴板列表的那个 `Callable`。
+     * 加载剪贴板列表的方法锚点。
      *
      * 锚点是它拼 SQL 用的格式串：`item_type` 的两个位（固定 / 最近使用）加时间下限，
      * 这是查询语义本身，改了它剪贴板就查错了 —— 比类名稳得多。
+     * 新版 Gboard（`enable_clipboard_query_refactoring`）把它搬到了
+     * `ClipboardContentProviderUtils` 的静态 `(Context, boolean) -> ImmutableList` 方法里，
+     * 旧版则在匿名 `Callable.call() -> Object` 中。
      */
     const val ANCHOR_LOADER = "(%s & %d) = 0 AND (%s & %d) = 0 AND %s >= ?"
 
-    /** 清理过期项的那个 `Callable`。锚点是它出错时打的原始方法名。 */
+    /** 清理过期项的方法锚点（出错时打的原始方法名）。新版是 `() -> void`，旧版是 `Callable.call()`。 */
     const val ANCHOR_CLEANER = "deleteExpiredItemsInternal"
 
     /**
@@ -68,30 +71,49 @@ internal object GboardDex {
     }
 
     /**
-     * 按字符串找一个无参、返回 `Object` 的方法 —— 也就是某个 `Callable.call()`。
+     * 按方法体里出现过的字符串找方法，并用 [verify] 核对签名/修饰符。
      *
-     * 这两个 Callable 都是匿名内部类，没有 TAG 可用，只能从它们方法体里的常量入手。
+     * 缓存格式为 `declaringClass#methodName`，命中缓存时同样走一遍 [verify]，
+     * 避免同名重载或原地覆盖安装导致找错方法。
      */
-    fun callableByString(ctx: HookCtx, anchor: String): Method? {
-        cachedName(ctx, "callable:$anchor")?.let { className ->
-            ctx.classOrNull(className)
-                ?.declaredMethods
-                ?.firstOrNull { it.parameterCount == 0 && it.returnType == Any::class.java }
-                ?.let { return it.apply { isAccessible = true } }
+    fun methodByString(
+        ctx: HookCtx,
+        anchor: String,
+        verify: (Method) -> Boolean = { true },
+    ): Method? {
+        cachedName(ctx, "method:$anchor")?.let { cached ->
+            val sep = cached.indexOf('#')
+            if (sep > 0) {
+                val className = cached.substring(0, sep)
+                val methodName = cached.substring(sep + 1)
+                ctx.classOrNull(className)
+                    ?.declaredMethods
+                    ?.firstOrNull {
+                        !it.isSynthetic &&
+                            it.name == methodName &&
+                            runCatching { verify(it) }.getOrDefault(false)
+                    }
+                    ?.let { return it.apply { isAccessible = true } }
+            }
         }
-        return scan(ctx, "扫 Callable $anchor") { dex ->
-            dex.findMethod {
-                matcher {
-                    paramCount = 0
-                    returnType = "java.lang.Object"
-                    usingStrings(anchor)
-                }
-            }.firstOrNull()?.getMethodInstance(ctx.classLoader)
+        return scan(ctx, "扫方法 $anchor") { dex ->
+            dex.findMethod { matcher { usingStrings(anchor) } }
+                .asSequence()
+                .mapNotNull { runCatching { it.getMethodInstance(ctx.classLoader) }.getOrNull() }
+                .firstOrNull { !it.isSynthetic && runCatching { verify(it) }.getOrDefault(false) }
         }?.apply {
             isAccessible = true
-            remember(ctx, "callable:$anchor", declaringClass.name)
+            remember(ctx, "method:$anchor", "${declaringClass.name}#$name")
         }
     }
+
+    /**
+     * 按字符串找一个无参、返回 `Object` 的方法 —— 也就是某个 `Callable.call()`。
+     *
+     * 保留兼容旧版 Gboard 的调用方。
+     */
+    fun callableByString(ctx: HookCtx, anchor: String): Method? =
+        methodByString(ctx, anchor) { it.parameterCount == 0 && it.returnType == Any::class.java }
 
     // -----------------------------------------------------------------------
 

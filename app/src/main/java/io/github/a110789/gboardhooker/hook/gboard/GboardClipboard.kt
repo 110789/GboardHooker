@@ -4,6 +4,8 @@ import android.content.Context
 import android.net.Uri
 import io.github.a110789.gboardhooker.hook.HookCtx
 import io.github.a110789.gboardhooker.hook.createReplaceHook
+import java.lang.reflect.Method
+import java.lang.reflect.Modifier
 
 /**
  * 剪贴板的三处限制。
@@ -64,23 +66,39 @@ internal object GboardClipboard {
      */
     fun installList(ctx: HookCtx, maxRecent: Int, ttlMillis: Long) {
         val refs = GboardRefs.of(ctx)
-        val loader = GboardDex.callableByString(ctx, GboardDex.ANCHOR_LOADER)
-            ?: error("找不到剪贴板装填逻辑")
+        val loader = GboardDex.methodByString(ctx, GboardDex.ANCHOR_LOADER) { m ->
+            isRefactoredLoader(m) || isLegacyLoader(m)
+        } ?: error("找不到剪贴板装填逻辑")
+
+        val isRefactored = isRefactoredLoader(loader)
+        val wrapResult = listWrapperFor(loader.returnType)
+        val emptyResult = wrapResult(emptyList())
 
         // 先把这几个解析跑一遍：装填发生在后台线程，那里抛异常只会得到一个空面板，
         // 不如在装 hook 的时候就炸出来，日志和界面上都能看到原因。
-        ctx.log.d("剪贴板入口：${refs.queryItems.declaringClass.name}，段头 ${refs.sepRecent.javaClass.name}")
+        ctx.log.d(
+            "剪贴板入口：${loader.declaringClass.name}#${loader.name}（重构路径=$isRefactored），" +
+                "查询 ${refs.queryItems.declaringClass.name}，段头 ${refs.sepRecent.javaClass.name}",
+        )
         check(refs.buildUri.parameterCount == 3) { "剪贴板 URI 方法形状不对" }
 
-        loader.createReplaceHook("gboard.clipboard.list") {
-            val context = ctx.appContextOrNull()
+        if (isRefactored) {
+            // 防止服务端 Phenotype 灰度把这个开关翻回 false 绕过已接管的重构查询方法。
+            runCatching { refs.overrideFlag(GboardRefs.FLAG_QUERY_REFACTORING, true) }
+        }
+
+        loader.createReplaceHook("gboard.clipboard.list") { param ->
+            val context = (param.args.getOrNull(0) as? Context) ?: ctx.appContextOrNull()
             if (context == null) {
                 ctx.log.w("装填剪贴板时拿不到 Context，退回空列表")
-                ArrayList<Any>()
+                emptyResult
             } else {
-                runCatching { build(ctx, refs, context, maxRecent, ttlMillis) }
-                    .onFailure { ctx.log.e("重建剪贴板列表失败", it) }
-                    .getOrDefault(ArrayList())
+                val includeSeparators =
+                    if (isRefactored) (param.args.getOrNull(1) as? Boolean) ?: true else true
+                runCatching {
+                    wrapResult(build(ctx, refs, context, maxRecent, ttlMillis, includeSeparators))
+                }.onFailure { ctx.log.e("重建剪贴板列表失败", it) }
+                    .getOrDefault(emptyResult)
             }
         }
         ctx.log.i("剪贴板列表已接管：最近 $maxRecent 条，有效期 ${ttlMillis / 60_000} 分钟")
@@ -98,8 +116,9 @@ internal object GboardClipboard {
      */
     fun installCleaner(ctx: HookCtx, ttlMillis: Long) {
         val refs = GboardRefs.of(ctx)
-        val cleaner = GboardDex.callableByString(ctx, GboardDex.ANCHOR_CLEANER)
-            ?: error("找不到剪贴板清理逻辑")
+        val cleaner = GboardDex.methodByString(ctx, GboardDex.ANCHOR_CLEANER) { m ->
+            m.parameterCount == 0 && (m.returnType == Void.TYPE || m.returnType == Any::class.java)
+        } ?: error("找不到剪贴板清理逻辑")
 
         cleaner.createReplaceHook("gboard.clipboard.cleaner") {
             if (ttlMillis > 0) {
@@ -116,7 +135,7 @@ internal object GboardClipboard {
                     }.onFailure { ctx.log.w("清理过期剪贴项失败：${it.message}") }
                 }
             }
-            // 原版这里返回的也是 null（Callable<Void>），后续回调只看有没有抛异常。
+            // 新版是 void 方法、旧版是 Callable<Void>，返回 null 两者都安全。
             null
         }
         val how = if (ttlMillis > 0) "超过 ${ttlMillis / 60_000} 分钟才清" else "不再自动清理"
@@ -140,6 +159,42 @@ internal object GboardClipboard {
 
     // -----------------------------------------------------------------------
 
+    private fun isRefactoredLoader(m: Method): Boolean =
+        Modifier.isStatic(m.modifiers) &&
+            m.parameterTypes.contentEquals(
+                arrayOf(Context::class.java, Boolean::class.javaPrimitiveType),
+            ) &&
+            List::class.java.isAssignableFrom(m.returnType)
+
+    private fun isLegacyLoader(m: Method): Boolean =
+        m.parameterCount == 0 && m.returnType == Any::class.java
+
+    /**
+     * 把我们拼好的 `ArrayList` 包装成原方法声明的返回类型。
+     *
+     * 旧版 `Callable.call()` 返回 `Object`（直接交 `ArrayList`）；新版
+     * `ClipboardContentProviderUtils.loadItems(Context, boolean)` 返回混淆后的 Guava
+     * `ImmutableList`，调用方会以该具体类型接收，必须用它身上的静态
+     * `copyOf(Collection)` 工厂方法包装回去。
+     */
+    private fun listWrapperFor(returnType: Class<*>): (List<Any>) -> Any {
+        if (returnType.isAssignableFrom(ArrayList::class.java)) {
+            return { list -> list as? ArrayList<Any> ?: ArrayList(list) }
+        }
+        val copyOf = returnType.declaredMethods.firstOrNull { m ->
+            Modifier.isStatic(m.modifiers) &&
+                !m.isSynthetic &&
+                m.returnType == returnType &&
+                m.parameterTypes.contentEquals(arrayOf(Collection::class.java))
+        }?.apply { isAccessible = true }
+            ?: error("在 ${returnType.name} 上认不出 Collection 工厂方法")
+
+        return { list ->
+            copyOf.invoke(null, list)
+                ?: error("${returnType.name}#${copyOf.name} 返回了 null")
+        }
+    }
+
     /**
      * 重建面板列表。
      *
@@ -153,6 +208,7 @@ internal object GboardClipboard {
         context: Context,
         maxRecent: Int,
         ttlMillis: Long,
+        includeSeparators: Boolean,
     ): ArrayList<Any> {
         val since = if (ttlMillis <= 0) 0L else (System.currentTimeMillis() - ttlMillis).coerceAtLeast(0L)
 
@@ -160,15 +216,20 @@ internal object GboardClipboard {
         val pinned = query(refs, context, SEL_PINNED, emptyArray())
         val other = query(refs, context, SEL_OTHER, emptyArray())
 
-        val out = ArrayList<Any>(recent.size + pinned.size + other.size + 3)
-        out.add(refs.sepRecent)
-        out.addAll(takeGroups(refs, recent, maxRecent))
-        out.add(refs.sepPinned)
-        out.addAll(pinned.take(MAX_PINNED))
-        out.add(refs.sepOther)
+        val recentPicked = takeGroups(refs, recent, maxRecent)
+        val pinnedPicked = pinned.take(MAX_PINNED)
+
+        val out = ArrayList<Any>(
+            recentPicked.size + pinnedPicked.size + other.size + if (includeSeparators) 3 else 0,
+        )
+        if (includeSeparators) out.add(refs.sepRecent)
+        out.addAll(recentPicked)
+        if (includeSeparators) out.add(refs.sepPinned)
+        out.addAll(pinnedPicked)
+        if (includeSeparators) out.add(refs.sepOther)
         out.addAll(other)
 
-        ctx.log.d("剪贴板：最近 ${out.size - pinned.size - other.size - 3}，固定 ${pinned.size}，其他 ${other.size}")
+        ctx.log.d("剪贴板：最近 ${recentPicked.size}，固定 ${pinnedPicked.size}，其他 ${other.size}")
         return out
     }
 

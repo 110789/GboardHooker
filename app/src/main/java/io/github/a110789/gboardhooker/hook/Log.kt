@@ -1,15 +1,21 @@
 package io.github.a110789.gboardhooker.hook
 
+import de.robv.android.xposed.XposedBridge
+
 /**
- * 日志出口——调用方不用改，这里直接空实现。
+ * 统一的日志出口。
  *
- * 之前排查 hook 装不上、DexKit 装不上原生库那几轮问题全靠这些日志，但功能稳定
- * 之后不再需要往 LSPosed 日志里写东西了，图省事没有把 `ctx.log.xxx(...)` 这些调用点
- * 一个个删掉（改动面太大，容易改出问题），直接让 [d]/[i]/[w]/[e] 什么都不做。
+ * 正常运行的调试/常规信息保持静默，避免刷屏 LSPosed 日志；
+ * 仅在发生警告或异常时写入 [XposedBridge.log]，方便后续版本失效时直接定位。
  */
 internal object Log {
+    private const val TAG = "[GboardHooker]"
+
     fun d(msg: String) {}
     fun i(msg: String) {}
-    fun w(msg: String) {}
-    fun e(msg: String, t: Throwable? = null) {}
+    fun w(msg: String) = XposedBridge.log("$TAG W $msg")
+    fun e(msg: String, t: Throwable? = null) {
+        XposedBridge.log("$TAG E $msg")
+        if (t != null) XposedBridge.log(t)
+    }
 }

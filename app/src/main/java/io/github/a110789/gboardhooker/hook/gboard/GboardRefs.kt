@@ -174,6 +174,9 @@ internal class GboardRefs private constructor(private val ctx: HookCtx) {
         /** 剪贴板字数上限的 flag 名，同时也是它所在类的锚点。 */
         const val FLAG_CHAR_LIMIT = "text_clip_item_char_limit"
 
+        /** 新版 Gboard 控制是否走重构后查询路径（ClipboardContentProviderUtils）的 flag。 */
+        const val FLAG_QUERY_REFACTORING = "enable_clipboard_query_refactoring"
+
         @Volatile
         private var cached: GboardRefs? = null
 
