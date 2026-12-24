@@ -25,8 +25,22 @@ internal object GboardModule {
         val charsOn = ctx.isEnabled(PrefKeys.FEATURE_CHARS, true)
 
         if (countOn || ttlOn) {
-            runCatching { installClipboardList(ctx, countOn, ttlOn) }
-                .onFailure { ctx.log.e("剪贴板条数/有效期接管失败", it) }
+            val maxItems = if (countOn) {
+                ctx.int(PrefKeys.MAX_ITEMS, PrefKeys.DEFAULT_MAX_ITEMS).coerceIn(1, 200)
+            } else {
+                PrefKeys.ORIGINAL_MAX_ITEMS
+            }
+            val ttl = if (ttlOn) ttlMillis(ctx) else PrefKeys.ORIGINAL_TTL_MILLIS
+
+            runCatching { GboardClipboard.installList(ctx, maxItems, ttl) }
+                .onFailure { ctx.log.e("剪贴板列表接管失败", it) }
+
+            // 有效期还多一步：过期清理那一侧也得换成同一把尺子。
+            // 独立捕获，避免与列表接管相互牵连。
+            if (ttlOn) {
+                runCatching { GboardClipboard.installCleaner(ctx, ttl) }
+                    .onFailure { ctx.log.e("剪贴板过期清理接管失败", it) }
+            }
         }
         if (charsOn) {
             runCatching {
@@ -34,22 +48,6 @@ internal object GboardModule {
                     .coerceIn(100, 2_000_000)
                 GboardClipboard.installCharLimit(ctx, limit)
             }.onFailure { ctx.log.e("剪贴板字数上限接管失败", it) }
-        }
-    }
-
-    /** 装填逻辑只有一处，两个功能都要它 —— 没开的那一项按原版默认值传进去。 */
-    private fun installClipboardList(ctx: HookCtx, countOn: Boolean, ttlOn: Boolean) {
-        val maxItems = if (countOn) {
-            ctx.int(PrefKeys.MAX_ITEMS, PrefKeys.DEFAULT_MAX_ITEMS).coerceIn(1, 200)
-        } else {
-            PrefKeys.ORIGINAL_MAX_ITEMS
-        }
-        val ttl = if (ttlOn) ttlMillis(ctx) else PrefKeys.ORIGINAL_TTL_MILLIS
-        GboardClipboard.installList(ctx, maxItems, ttl)
-
-        // 有效期还多一步：过期清理那一侧也得换成同一把尺子。
-        if (ttlOn) {
-            GboardClipboard.installCleaner(ctx, ttlMillis(ctx))
         }
     }
 
